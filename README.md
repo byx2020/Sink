@@ -1,5 +1,7 @@
 # ⚡ Sink
 
+**English** | [简体中文](./README.zh-CN.md)
+
 **A Simple, Speedy, Secure, and Serverless Link Shortener with Analytics, Running Entirely on Cloudflare.**
 
 [Website](https://sink.cool) · [Documentation](https://docs.sink.cool) · [API Reference](https://sink.cool/_docs/scalar)
