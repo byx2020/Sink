@@ -280,6 +280,11 @@ jobs:
     env:
       CI: 'true'
       NODE_OPTIONS: --max-old-space-size=8192
+      # `tests/utils.ts` authenticates against the local Miniflare Worker with
+      # `import.meta.env.SINK_SITE_TOKEN` (loaded from the process env by
+      # `loadEnv(mode, cwd, '')`). This is a throwaway CI-only value; the
+      # production token stays in Cloudflare Secrets and is never exposed here.
+      SINK_SITE_TOKEN: ci-test-token
     steps:
       - name: Checkout sync PR branch
         uses: actions/checkout@v5
