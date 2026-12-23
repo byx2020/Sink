@@ -199,5 +199,6 @@ claude mcp add --transport http sink https://sink.cool/api/mcp --header "Authori
 
 - 界面与文档的简体中文已由上游内置提供（`i18n/locales/zh-CN/` 与 `docs/content/docs/**/*.zh-CN.mdx`），本 Fork 不再单独维护旧版界面/文档译稿。
 - 本 Fork 额外保留的中文文件（Fork 自有，不修改上游文件）：`README.zh-CN.md`、`AGENTS.zh-CN.md`、`CODE_OF_CONDUCT.zh-CN.md`、`skills/sink/SKILL.zh-CN.md`。
+- API 文档站（`/_docs/`、`/_docs/scalar`、`/_docs/swagger` 与 `/_docs/openapi.json`）的简体中文由 Fork 自有中间件与词典提供：`server/middleware/0.openapi-i18n.ts`、`server/i18n/openapi.zh-CN.json`，并由 `tests/openapi-i18n.spec.ts` 校验覆盖率；这些文件均在同步工作流的覆盖层列表中，不会随上游更新丢失。
 - 迁移前的 `master`（基于上游 v0.2.10，含旧版全量中文翻译与 `wrangler.jsonc`）保存在标签 `backup/pre-v0.4.0-2026-12-23`。
 - 部署到 Cloudflare Workers 时，请通过 `DEPLOY_*` 环境变量提供本 Fork 自己的 D1/KV/R2 资源配置，详见上游[升级与数据迁移](https://docs.sink.cool/zh-CN/deployment/upgrading)文档。

@@ -14,6 +14,9 @@ export const OVERLAY_FILES = [
   'AGENTS.zh-CN.md',
   'CODE_OF_CONDUCT.zh-CN.md',
   'skills/sink/SKILL.zh-CN.md',
+  'server/middleware/0.openapi-i18n.ts',
+  'server/i18n/openapi.zh-CN.json',
+  'tests/openapi-i18n.spec.ts',
 ]
 
 // Fork-owned paths that are restored from master on every sync so the updater
