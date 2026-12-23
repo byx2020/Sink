@@ -1,0 +1,554 @@
+name: Sync Sink upstream release
+
+# PR-gated upstream synchronization for the byx2020/Sink fork.
+#
+# Flow:
+#   1. Resolve the latest stable upstream Release (or upstream master on the
+#      manual `edge` channel) and build a sync plan.
+#   2. Build a branch from master whose tree is "upstream target + fork-owned
+#      Chinese overlay/protected paths" and push it as sync/upstream-*.
+#   3. Open or update a pull request. Never push directly to master.
+#   4. Validate overlay integrity plus install/locales/types/tests/build on the
+#      PR branch, report the result on the PR, and only auto-merge when the
+#      change is a safe stable update and every check passed.
+#
+# Required repository variables (optional):
+#   SINK_SYNC_MAX_CHANGED_FILES  default 80
+#   SINK_SYNC_MAX_CHANGED_LINES  default 3000
+#   SINK_SYNC_CHANNEL            default stable
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'stable = latest upstream GitHub Release; edge = upstream master (PR only, never auto-merged)'
+        required: true
+        default: stable
+        type: choice
+        options:
+          - stable
+          - edge
+      auto_merge:
+        description: 'Auto-merge the PR after all checks pass (only safe stable patch updates; 0.x minor/major/edge stay manual)'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sink-upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: miantiao-me/Sink
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  plan:
+    name: Plan upstream sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      update_required: ${{ steps.plan.outputs.update_required }}
+      reason: ${{ steps.plan.outputs.reason }}
+      channel: ${{ steps.plan.outputs.channel }}
+      target_ref: ${{ steps.plan.outputs.target_ref }}
+      target_commit: ${{ steps.plan.outputs.target_commit }}
+      target_version: ${{ steps.plan.outputs.target_version }}
+      base_version: ${{ steps.plan.outputs.base_version }}
+      base_commit: ${{ steps.plan.outputs.base_commit }}
+      semver_type: ${{ steps.plan.outputs.semver_type }}
+      semver_label: ${{ steps.plan.outputs.semver_label }}
+      merge_base: ${{ steps.plan.outputs.merge_base }}
+      upstream_commits: ${{ steps.plan.outputs.upstream_commits }}
+      files_changed: ${{ steps.plan.outputs.files_changed }}
+      lines_changed: ${{ steps.plan.outputs.lines_changed }}
+      additions: ${{ steps.plan.outputs.additions }}
+      deletions: ${{ steps.plan.outputs.deletions }}
+      manual_reasons: ${{ steps.plan.outputs.manual_reasons }}
+      auto_merge_requested: ${{ steps.plan.outputs.auto_merge_requested }}
+      auto_merge_eligible: ${{ steps.plan.outputs.auto_merge_eligible }}
+      branch: ${{ steps.plan.outputs.branch }}
+      pr_title: ${{ steps.plan.outputs.pr_title }}
+      threshold_files: ${{ steps.plan.outputs.threshold_files }}
+      threshold_lines: ${{ steps.plan.outputs.threshold_lines }}
+    steps:
+      - name: Checkout fork default branch
+        uses: actions/checkout@v5
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Resolve upstream target
+        id: target
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHANNEL: ${{ inputs.channel || vars.SINK_SYNC_CHANNEL || 'stable' }}
+          AUTO_MERGE_REQUESTED: ${{ github.event_name != 'workflow_dispatch' || inputs.auto_merge == true }}
+        run: |
+          set -euo pipefail
+          is_fork="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.fork')"
+          if [ "${is_fork}" != "true" ]; then
+            echo "This repository must remain a GitHub Fork of ${UPSTREAM_REPOSITORY}." >&2
+            exit 1
+          fi
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git" 2>/dev/null \
+            || git remote set-url upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
+
+          case "${CHANNEL}" in
+            stable)
+              release_json="$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest")"
+              target_ref="$(jq -r '.tag_name // empty' <<<"${release_json}")"
+              prerelease="$(jq -r '.prerelease' <<<"${release_json}")"
+              draft="$(jq -r '.draft' <<<"${release_json}")"
+              if [ -z "${target_ref}" ] || [ "${prerelease}" != "false" ] || [ "${draft}" != "false" ]; then
+                echo "Latest upstream release is not a published stable release (tag='${target_ref}', prerelease='${prerelease}', draft='${draft}')." >&2
+                exit 1
+              fi
+              git fetch --force upstream --tags
+              target_commit="$(git rev-parse --verify "refs/tags/${target_ref}^{commit}")"
+              ;;
+            edge)
+              git fetch --force upstream "refs/heads/master:refs/remotes/upstream/master"
+              target_ref="upstream/master"
+              target_commit="$(git rev-parse --verify "refs/remotes/upstream/master^{commit}")"
+              ;;
+            *)
+              echo "Unsupported channel: ${CHANNEL}" >&2
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "channel=${CHANNEL}"
+            echo "target_ref=${target_ref}"
+            echo "target_commit=${target_commit}"
+            echo "auto_merge_requested=${AUTO_MERGE_REQUESTED}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Resolved ${CHANNEL} target ${target_ref} (${target_commit:0:12}); auto_merge_requested=${AUTO_MERGE_REQUESTED}"
+
+      - name: Build sync plan
+        id: plan
+        shell: bash
+        env:
+          CHANNEL: ${{ steps.target.outputs.channel }}
+          TARGET_REF: ${{ steps.target.outputs.target_ref }}
+          TARGET_COMMIT: ${{ steps.target.outputs.target_commit }}
+          AUTO_MERGE_REQUESTED: ${{ steps.target.outputs.auto_merge_requested }}
+          MAX_FILES: ${{ vars.SINK_SYNC_MAX_CHANGED_FILES || '80' }}
+          MAX_LINES: ${{ vars.SINK_SYNC_MAX_CHANGED_LINES || '3000' }}
+        run: |
+          set -euo pipefail
+          node scripts/upstream-sync/plan.mjs
+
+  prepare:
+    name: Prepare PR branch
+    needs: plan
+    if: needs.plan.outputs.update_required == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      changed: ${{ steps.prepare.outputs.changed }}
+      reason: ${{ steps.prepare.outputs.reason }}
+      branch: ${{ needs.plan.outputs.branch }}
+      head_sha: ${{ steps.prepare.outputs.head_sha }}
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+      files_changed: ${{ steps.prepare.outputs.files_changed || needs.plan.outputs.files_changed }}
+      lines_changed: ${{ steps.prepare.outputs.lines_changed || needs.plan.outputs.lines_changed }}
+      additions: ${{ steps.prepare.outputs.additions || needs.plan.outputs.additions }}
+      deletions: ${{ steps.prepare.outputs.deletions || needs.plan.outputs.deletions }}
+      upstream_commits: ${{ steps.prepare.outputs.upstream_commits || needs.plan.outputs.upstream_commits }}
+    steps:
+      - name: Checkout fork default branch
+        uses: actions/checkout@v5
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Fetch upstream target
+        shell: bash
+        env:
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          TARGET_REF: ${{ needs.plan.outputs.target_ref }}
+          TARGET_COMMIT: ${{ needs.plan.outputs.target_commit }}
+        run: |
+          set -euo pipefail
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git" 2>/dev/null \
+            || git remote set-url upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
+          if [ "${CHANNEL}" = "stable" ]; then
+            git fetch --force upstream --tags
+            resolved="$(git rev-parse --verify "refs/tags/${TARGET_REF}^{commit}")"
+          else
+            git fetch --force upstream "refs/heads/master:refs/remotes/upstream/master"
+            resolved="$(git rev-parse --verify "refs/remotes/upstream/master^{commit}")"
+          fi
+          if [ "${resolved}" != "${TARGET_COMMIT}" ]; then
+            echo "Upstream target moved during the run (plan=${TARGET_COMMIT}, fetched=${resolved}). Re-run the workflow." >&2
+            exit 1
+          fi
+
+      - name: Prepare overlay merge commit
+        id: prepare
+        shell: bash
+        env:
+          BASE_COMMIT: ${{ needs.plan.outputs.base_commit }}
+          TARGET_COMMIT: ${{ needs.plan.outputs.target_commit }}
+          TARGET_REF: ${{ needs.plan.outputs.target_ref }}
+          TARGET_VERSION: ${{ needs.plan.outputs.target_version }}
+          BASE_VERSION: ${{ needs.plan.outputs.base_version }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          BRANCH: ${{ needs.plan.outputs.branch }}
+          SEMVER_TYPE: ${{ needs.plan.outputs.semver_type }}
+        run: |
+          set -euo pipefail
+          git config user.name "sink-upstream-sync[bot]"
+          git config user.email "sink-upstream-sync[bot]@users.noreply.github.com"
+          # Copy the updater out of the worktree before read-tree replaces it.
+          mkdir -p "${RUNNER_TEMP}/upstream-sync"
+          cp scripts/upstream-sync/*.mjs "${RUNNER_TEMP}/upstream-sync/"
+          node "${RUNNER_TEMP}/upstream-sync/prepare.mjs"
+
+      - name: Open or update pull request
+        id: pr
+        if: steps.prepare.outputs.changed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ needs.plan.outputs.branch }}
+          PR_TITLE: ${{ needs.plan.outputs.pr_title }}
+          HEAD_SHA: ${{ steps.prepare.outputs.head_sha }}
+          TARGET_REF: ${{ needs.plan.outputs.target_ref }}
+          TARGET_COMMIT: ${{ needs.plan.outputs.target_commit }}
+          TARGET_VERSION: ${{ needs.plan.outputs.target_version }}
+          BASE_VERSION: ${{ needs.plan.outputs.base_version }}
+          BASE_COMMIT: ${{ needs.plan.outputs.base_commit }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          SEMVER_TYPE: ${{ needs.plan.outputs.semver_type }}
+          SEMVER_LABEL: ${{ needs.plan.outputs.semver_label }}
+          UPSTREAM_COMMITS: ${{ steps.prepare.outputs.upstream_commits }}
+          FILES_CHANGED: ${{ steps.prepare.outputs.files_changed }}
+          LINES_CHANGED: ${{ steps.prepare.outputs.lines_changed }}
+          ADDITIONS: ${{ steps.prepare.outputs.additions }}
+          DELETIONS: ${{ steps.prepare.outputs.deletions }}
+          MANUAL_REASONS: ${{ needs.plan.outputs.manual_reasons }}
+          AUTO_MERGE_REQUESTED: ${{ needs.plan.outputs.auto_merge_requested }}
+          AUTO_MERGE_ELIGIBLE: ${{ needs.plan.outputs.auto_merge_eligible }}
+          THRESHOLD_FILES: ${{ needs.plan.outputs.threshold_files }}
+          THRESHOLD_LINES: ${{ needs.plan.outputs.threshold_lines }}
+        run: |
+          set -euo pipefail
+          RENDER_KIND=pr-body node "${RUNNER_TEMP}/upstream-sync/render.mjs" > "${RUNNER_TEMP}/pr-body.md"
+          pr_number="$(gh pr list --head "${BRANCH}" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "${pr_number}" ]; then
+            gh pr edit "${pr_number}" --title "${PR_TITLE}" --body-file "${RUNNER_TEMP}/pr-body.md" >/dev/null
+            echo "Updated existing PR #${pr_number} for ${BRANCH}."
+          else
+            gh pr create --base master --head "${BRANCH}" --title "${PR_TITLE}" --body-file "${RUNNER_TEMP}/pr-body.md" >/dev/null
+            pr_number="$(gh pr list --head "${BRANCH}" --state open --json number --jq '.[0].number // empty')"
+            echo "Created PR #${pr_number} for ${BRANCH}."
+          fi
+          if [ -z "${pr_number}" ]; then
+            echo "Could not locate an open PR for ${BRANCH}." >&2
+            exit 1
+          fi
+          echo "pr_number=${pr_number}" >> "${GITHUB_OUTPUT}"
+
+  validate:
+    name: Validate sync PR
+    needs: [plan, prepare]
+    if: needs.prepare.outputs.changed == 'true' && needs.prepare.outputs.pr_number != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      failed_checks: ${{ steps.integrity.outputs.failed_checks }}
+      integrity_ok: ${{ steps.integrity.outputs.integrity_ok }}
+    env:
+      CI: 'true'
+      NODE_OPTIONS: --max-old-space-size=8192
+    steps:
+      - name: Checkout sync PR branch
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.plan.outputs.branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Verify overlay integrity
+        id: integrity
+        shell: bash
+        env:
+          BASE_COMMIT: ${{ needs.plan.outputs.base_commit }}
+          TARGET_COMMIT: ${{ needs.plan.outputs.target_commit }}
+          TARGET_REF: ${{ needs.plan.outputs.target_ref }}
+          TARGET_VERSION: ${{ needs.plan.outputs.target_version }}
+          BASE_VERSION: ${{ needs.plan.outputs.base_version }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          SEMVER_TYPE: ${{ needs.plan.outputs.semver_type }}
+          AUTO_MERGE_ELIGIBLE: ${{ needs.plan.outputs.auto_merge_eligible }}
+          MANUAL_REASONS: ${{ needs.plan.outputs.manual_reasons }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          node scripts/upstream-sync/validate.mjs
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # `pnpm build` generates src/routeTree.gen.ts and .output/server/worker.mjs,
+      # which both the type-aware lint/typecheck and the Worker tests consume.
+      - name: Build
+        run: pnpm build
+
+      - name: Typecheck and lint
+        run: pnpm types:check
+
+      - name: Check locales
+        run: pnpm locales:check
+
+      - name: Run tests
+        run: pnpm test --run
+
+  merge:
+    name: Auto-merge validated PR
+    needs: [plan, prepare, validate]
+    if: >-
+      needs.prepare.outputs.changed == 'true' &&
+      needs.prepare.outputs.pr_number != '' &&
+      needs.plan.outputs.auto_merge_eligible == 'true' &&
+      needs.validate.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          BRANCH: ${{ needs.plan.outputs.branch }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          TARGET_REF: ${{ needs.plan.outputs.target_ref }}
+        run: |
+          set -euo pipefail
+          pr_json="$(gh pr view "${PR_NUMBER}" --json state,baseRefName,headRefOid,mergeable,isDraft)"
+          state="$(jq -r '.state' <<<"${pr_json}")"
+          base="$(jq -r '.baseRefName' <<<"${pr_json}")"
+          head="$(jq -r '.headRefOid' <<<"${pr_json}")"
+          mergeable="$(jq -r '.mergeable' <<<"${pr_json}")"
+          draft="$(jq -r '.isDraft' <<<"${pr_json}")"
+          if [ "${state}" != "OPEN" ]; then
+            echo "PR #${PR_NUMBER} is not open (state=${state})." >&2
+            exit 1
+          fi
+          if [ "${base}" != "master" ]; then
+            echo "PR #${PR_NUMBER} targets ${base}, expected master." >&2
+            exit 1
+          fi
+          if [ "${draft}" != "false" ]; then
+            echo "PR #${PR_NUMBER} is a draft; refusing to auto-merge." >&2
+            exit 1
+          fi
+          if [ "${head}" != "${HEAD_SHA}" ]; then
+            echo "PR #${PR_NUMBER} head changed: expected ${HEAD_SHA}, got ${head}." >&2
+            exit 1
+          fi
+          for attempt in 1 2 3 4 5; do
+            if [ "${mergeable}" != "UNKNOWN" ]; then break; fi
+            sleep 3
+            pr_json="$(gh pr view "${PR_NUMBER}" --json state,baseRefName,headRefOid,mergeable,isDraft)"
+            state="$(jq -r '.state' <<<"${pr_json}")"
+            base="$(jq -r '.baseRefName' <<<"${pr_json}")"
+            head="$(jq -r '.headRefOid' <<<"${pr_json}")"
+            mergeable="$(jq -r '.mergeable' <<<"${pr_json}")"
+            draft="$(jq -r '.isDraft' <<<"${pr_json}")"
+            if [ "${state}" != "OPEN" ] || [ "${base}" != "master" ] || [ "${draft}" != "false" ] || [ "${head}" != "${HEAD_SHA}" ]; then
+              echo "PR #${PR_NUMBER} changed while waiting for mergeability." >&2
+              exit 1
+            fi
+          done
+          if [ "${mergeable}" != "MERGEABLE" ]; then
+            echo "PR #${PR_NUMBER} is not mergeable (mergeable=${mergeable})." >&2
+            exit 1
+          fi
+          # Use the REST merge endpoint with the expected head SHA so a branch
+          # update racing with validation can never be merged unreviewed.
+          gh api --method PUT "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/merge" \
+            -f sha="${HEAD_SHA}" \
+            -f merge_method=merge \
+            -f commit_title="chore(sync): merge upstream ${TARGET_REF} (#${PR_NUMBER})" >/dev/null
+          echo "Merged PR #${PR_NUMBER} (${HEAD_SHA:0:12}) into master."
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${BRANCH}" >/dev/null 2>&1 \
+            || echo "::warning::Could not delete sync branch ${BRANCH} automatically (non-fatal)."
+
+  report:
+    name: Report sync result
+    needs: [plan, prepare, validate, merge]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      checks: write
+    steps:
+      - name: Checkout repository for report scripts
+        uses: actions/checkout@v5
+        with:
+          ref: master
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Report result to PR and job summary
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+          MERGE_RESULT: ${{ needs.merge.result }}
+          UPDATE_REQUIRED: ${{ needs.plan.outputs.update_required }}
+          REASON: ${{ needs.plan.outputs.reason }}
+          PREPARE_CHANGED: ${{ needs.prepare.outputs.changed }}
+          PREPARE_REASON: ${{ needs.prepare.outputs.reason }}
+          CHANNEL: ${{ needs.plan.outputs.channel || inputs.channel || vars.SINK_SYNC_CHANNEL || 'stable' }}
+          TARGET_REF: ${{ needs.plan.outputs.target_ref }}
+          TARGET_COMMIT: ${{ needs.plan.outputs.target_commit }}
+          TARGET_VERSION: ${{ needs.plan.outputs.target_version }}
+          BASE_VERSION: ${{ needs.plan.outputs.base_version }}
+          BASE_COMMIT: ${{ needs.plan.outputs.base_commit }}
+          SEMVER_TYPE: ${{ needs.plan.outputs.semver_type }}
+          SEMVER_LABEL: ${{ needs.plan.outputs.semver_label }}
+          UPSTREAM_COMMITS: ${{ needs.prepare.outputs.upstream_commits || needs.plan.outputs.upstream_commits }}
+          FILES_CHANGED: ${{ needs.prepare.outputs.files_changed || needs.plan.outputs.files_changed }}
+          LINES_CHANGED: ${{ needs.prepare.outputs.lines_changed || needs.plan.outputs.lines_changed }}
+          ADDITIONS: ${{ needs.prepare.outputs.additions || needs.plan.outputs.additions }}
+          DELETIONS: ${{ needs.prepare.outputs.deletions || needs.plan.outputs.deletions }}
+          MANUAL_REASONS: ${{ needs.plan.outputs.manual_reasons }}
+          AUTO_MERGE_REQUESTED: ${{ needs.plan.outputs.auto_merge_requested }}
+          AUTO_MERGE_ELIGIBLE: ${{ needs.plan.outputs.auto_merge_eligible }}
+          THRESHOLD_FILES: ${{ needs.plan.outputs.threshold_files || '80' }}
+          THRESHOLD_LINES: ${{ needs.plan.outputs.threshold_lines || '3000' }}
+          BRANCH: ${{ needs.plan.outputs.branch }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          FAILED_CHECKS: ${{ needs.validate.outputs.failed_checks }}
+        run: |
+          set -euo pipefail
+          status="unknown"
+          if [ "${PLAN_RESULT}" != "success" ]; then
+            status="plan_failed"
+          elif [ "${UPDATE_REQUIRED}" != "true" ]; then
+            status="noop"
+          elif [ "${PREPARE_RESULT}" != "success" ]; then
+            status="prepare_failed"
+          elif [ "${PREPARE_CHANGED}" != "true" ]; then
+            status="noop"
+          elif [ "${VALIDATE_RESULT}" = "success" ] && [ "${MERGE_RESULT}" = "success" ]; then
+            status="merged"
+          elif [ "${VALIDATE_RESULT}" = "success" ] && [ "${AUTO_MERGE_ELIGIBLE}" = "true" ]; then
+            status="merge_failed"
+          elif [ "${VALIDATE_RESULT}" = "success" ]; then
+            status="ready"
+          elif [ "${VALIDATE_RESULT}" = "failure" ] || [ "${VALIDATE_RESULT}" = "cancelled" ] || [ "${VALIDATE_RESULT}" = "skipped" ]; then
+            status="validation_failed"
+          else
+            status="unknown"
+          fi
+
+          pr_number="${PR_NUMBER:-}"
+          if [ -z "${pr_number}" ] && [ -n "${BRANCH:-}" ]; then
+            pr_number="$(gh pr list --head "${BRANCH}" --state open --json number --jq '.[0].number // empty' 2>/dev/null || true)"
+          fi
+          export STATUS="${status}"
+          export PR_NUMBER="${pr_number}"
+
+          RENDER_KIND=summary node scripts/upstream-sync/render.mjs >> "${GITHUB_STEP_SUMMARY}"
+          RENDER_KIND=summary node scripts/upstream-sync/render.mjs
+
+          case "${status}" in
+            merged|ready|validation_failed|merge_failed|prepare_failed|plan_failed|unknown)
+              if [ -n "${pr_number}" ]; then
+                marker="<!-- sink-sync-report:${HEAD_SHA:-none}:${status} -->"
+                existing="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${pr_number}/comments" --jq '.[].body' 2>/dev/null | grep -F "${marker}" || true)"
+                if [ -z "${existing}" ]; then
+                  RENDER_KIND=comment node scripts/upstream-sync/render.mjs > "${RUNNER_TEMP}/sink-sync-comment.md"
+                  gh pr comment "${pr_number}" --body-file "${RUNNER_TEMP}/sink-sync-comment.md" >/dev/null \
+                    || echo "::warning::Could not post status comment to PR #${pr_number}."
+                fi
+              fi
+              ;;
+          esac
+
+          case "${status}" in
+            plan_failed|prepare_failed)
+              if [ -z "${pr_number}" ]; then
+                has_issues="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.has_issues' 2>/dev/null || echo false)"
+                if [ "${has_issues}" = "true" ]; then
+                  issue_title="Sink upstream sync requires attention"
+                  existing_issue="$(gh issue list --state open --search "${issue_title} in:title" --json number --jq '.[0].number // empty' 2>/dev/null || true)"
+                  RENDER_KIND=issue node scripts/upstream-sync/render.mjs > "${RUNNER_TEMP}/sink-sync-issue.md"
+                  if [ -z "${existing_issue}" ]; then
+                    gh issue create --title "${issue_title}" --body-file "${RUNNER_TEMP}/sink-sync-issue.md" >/dev/null \
+                      || echo "::warning::Could not create tracking issue."
+                  else
+                    gh issue comment "${existing_issue}" --body-file "${RUNNER_TEMP}/sink-sync-issue.md" >/dev/null \
+                      || echo "::warning::Could not comment on tracking issue #${existing_issue}."
+                  fi
+                else
+                  echo "::notice::Issues are disabled on ${GITHUB_REPOSITORY}; failure details are in this run summary."
+                fi
+              fi
+              ;;
+          esac
+
+          # Surface the validation outcome as a check run on the sync PR head
+          # so it is visible in the PR Checks UI and can be used as a required
+          # status check later without changing the workflow.
+          if [ -n "${HEAD_SHA:-}" ]; then
+            conclusion=""
+            case "${status}" in
+              merged|ready) conclusion="success" ;;
+              validation_failed|merge_failed) conclusion="failure" ;;
+            esac
+            if [ -n "${conclusion}" ]; then
+              gh api --method POST "repos/${GITHUB_REPOSITORY}/check-runs" \
+                -f name="upstream-sync/validation" \
+                -f head_sha="${HEAD_SHA}" \
+                -f status="completed" \
+                -f conclusion="${conclusion}" \
+                -f details_url="${RUN_URL}" \
+                -f "output[title]=Sink upstream sync: ${status}" \
+                -f "output[summary]=Target ${TARGET_REF}; plan=${PLAN_RESULT}, prepare=${PREPARE_RESULT}, validate=${VALIDATE_RESULT}, merge=${MERGE_RESULT}. Run: ${RUN_URL}" >/dev/null \
+                || echo "::warning::Could not create PR check run."
+            fi
+          fi
