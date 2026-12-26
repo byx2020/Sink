@@ -90,6 +90,9 @@
     "The slug identifying the short link.": "标识短链接的 slug。",
     "Password protection for the link. An empty string clears it; omitting keeps the stored one.": "链接的访问密码保护。发送空字符串可清除密码；省略则保留已存储的密码。",
     "Normalized target URL to match exactly.": "精确匹配的规范化目标 URL。",
-    "Maximum number of results, 1-1000.": "最大结果数量，范围 1–1000。"
+    "Maximum number of results, 1-1000.": "最大结果数量，范围 1–1000。",
+    "Export access statistics as CSV": "将访问统计数据导出为 CSV",
+    "Return up to five analytics dimensions for the same filters. A failed dimension has a null result.": "返回同一筛选条件下最多五个分析维度的数据。失败的维度结果为 null。",
+    "Comma-separated names of the access-log dimensions.": "以逗号分隔的访问日志维度名称。"
   }
 }
